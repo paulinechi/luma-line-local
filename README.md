@@ -46,6 +46,9 @@ Fill in:
 - `OPENAI_COMPAT_API_KEY` (if your server expects auth)
 - `ELEVENLABS_API_KEY`
 - `VOICE_ID`
+- `TWILIO_STREAM_URL` (optional, overrides auto-derived stream URL)
+- `TWILIO_RELAY_URL` (optional, overrides auto-derived relay URL)
+- `TWILIO_GREETING` (optional custom greeting)
 
 2. **Install dependencies**
 
@@ -213,6 +216,74 @@ Then restart the Node server.
 ### Server → Client (Binary)
 
 - Audio bytes (`audio/mpeg`) streamed from ElevenLabs
+
+## Twilio Integration (Phone Calls)
+
+This backend supports two Twilio modes:
+1) **ConversationRelay** (recommended, fastest to wire)  
+2) **Media Streams** (full control of audio pipeline)
+
+### 1) Configure Twilio Voice Webhook
+
+Point your Twilio Phone Number **Voice** webhook to:
+
+```
+https://your-domain/twilio/voice
+```
+
+Set method to **POST**.
+
+### 2) TwiML Response
+
+#### ConversationRelay (default)
+
+The server responds with:
+
+```
+<Response>
+  <Connect>
+    <ConversationRelay
+      url="wss://your-domain/twilio/relay"
+      welcomeGreeting="Hi, I'm Maya ... take your time. What's going on for you right now?"
+      welcomeGreetingInterruptible="none"
+      ttsProvider="ElevenLabs"
+    />
+  </Connect>
+</Response>
+```
+
+#### Media Streams (set `TWILIO_MODE=stream`)
+
+The server responds with:
+
+```
+<Response>
+  <Connect>
+    <Stream url="wss://your-domain/twilio/stream" />
+  </Connect>
+</Response>
+```
+
+### 3) WebSocket Stream
+
+#### ConversationRelay (`/twilio/relay`)
+
+Twilio sends JSON events (`setup`, `prompt`, `interrupt`). The server responds with `text` events. Twilio handles STT/TTS, including the greeting.
+
+#### Media Streams (`/twilio/stream`)
+
+Twilio connects to `wss://your-domain/twilio/stream` and sends JSON events:
+`start`, `media` (base64 µ-law 8k), `stop`. The server decodes, upsamples to 16k PCM, runs STT → triage → LLM → TTS, then streams µ-law 8k audio back to Twilio.
+
+### 4) Greeting + Barge-In
+
+On call start, Twilio plays a short greeting (`TWILIO_GREETING`). Barge-in is enabled only after the greeting finishes.
+
+If you are testing locally with ngrok, set:
+
+```
+TWILIO_STREAM_URL=wss://<your-ngrok>.ngrok-free.app/twilio/stream
+```
 
 ## Safety + Ethics
 
