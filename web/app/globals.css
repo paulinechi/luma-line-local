@@ -112,6 +112,29 @@ main {
   color: var(--muted);
 }
 
+.music-button {
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(139, 92, 246, 0.3);
+  background: linear-gradient(120deg, rgba(139, 92, 246, 0.1), rgba(59, 130, 246, 0.1));
+  font-size: 13px;
+  font-weight: 600;
+  color: #7c3aed;
+  cursor: pointer;
+  transition: transform 0.2s ease, opacity 0.2s ease;
+  animation: pulse 2s ease-in-out infinite;
+}
+
+.music-button:hover {
+  transform: scale(1.02);
+  opacity: 0.9;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.7; }
+}
+
 .handoff {
   padding: 10px 14px;
   border-radius: 12px;

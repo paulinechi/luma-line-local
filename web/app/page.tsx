@@ -30,7 +30,10 @@ type ControlMessage =
   | { type: "TTS_INTERRUPTED" }
   | { type: "HANDOFF_TRIGGERED" }
   | { type: "STATUS"; status: Status }
-  | { type: "ERROR"; message: string };
+  | { type: "ERROR"; message: string }
+  | { type: "MUSIC_INTRO"; text: string }
+  | { type: "MUSIC_AUDIO"; audio: string; format: string }
+  | { type: "MUSIC_END" };
 
 function generateId() {
   return Math.random().toString(36).slice(2);
@@ -85,6 +88,7 @@ export default function Home() {
   const [status, setStatus] = useState<Status>("idle");
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([]);
   const [handoffActive, setHandoffActive] = useState(false);
+  const [musicPlaying, setMusicPlaying] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -100,6 +104,9 @@ export default function Home() {
   const vadHotFramesRef = useRef(0);
   const ttsStartedAtRef = useRef(0);
   const bargeInCooldownRef = useRef(0);
+
+  // Separate audio element for background music
+  const musicAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const partialIdRef = useRef<string | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
@@ -153,6 +160,30 @@ export default function Home() {
       ...prev,
       { id: generateId(), role: "system", text }
     ]);
+  };
+
+  // Play background music (separate from TTS, lower volume)
+  const playBackgroundMusic = (base64Audio: string) => {
+    if (!musicAudioRef.current) {
+      const audio = new Audio();
+      audio.volume = 0.3; // 30% volume for background
+      audio.loop = true; // Loop the music
+      musicAudioRef.current = audio;
+    }
+    const audioData = Uint8Array.from(atob(base64Audio), c => c.charCodeAt(0));
+    const blob = new Blob([audioData], { type: "audio/mpeg" });
+    const url = URL.createObjectURL(blob);
+    musicAudioRef.current.src = url;
+    musicAudioRef.current.play().catch(console.error);
+    setMusicPlaying(true);
+  };
+
+  const stopBackgroundMusic = () => {
+    if (musicAudioRef.current) {
+      musicAudioRef.current.pause();
+      musicAudioRef.current.src = "";
+      setMusicPlaying(false);
+    }
   };
 
   const resetPlayback = () => {
@@ -275,6 +306,7 @@ export default function Home() {
       mediaStreamRef.current = null;
     }
     resetPlayback();
+    stopBackgroundMusic(); // Stop background music on call end
     isAgentSpeakingRef.current = false;
     if (!options?.skipStatus) {
       setStatus("idle");
@@ -400,6 +432,15 @@ export default function Home() {
             console.error(message.message);
             addSystem(`Audio error: ${message.message}`);
             break;
+          case "MUSIC_INTRO":
+            addSystem(`🎵 ${message.text}`);
+            break;
+          case "MUSIC_AUDIO":
+            playBackgroundMusic(message.audio);
+            break;
+          case "MUSIC_END":
+            // Music continues playing in background, don't stop it
+            break;
           default:
             break;
         }
@@ -441,6 +482,15 @@ export default function Home() {
             </button>
           )}
           <div className="status-pill">Status: {status}</div>
+          {musicPlaying && (
+            <button 
+              className="music-button" 
+              onClick={stopBackgroundMusic}
+              title="Stop background music"
+            >
+              🎵 Music Playing (click to stop)
+            </button>
+          )}
         </div>
 
         {handoffActive && (

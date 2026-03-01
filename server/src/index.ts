@@ -600,7 +600,7 @@ async function handleFinalTranscript(
     transcript
   );
 
-  // Generate music in parallel if it's turn 3
+  // Generate music in parallel if it's turn 3 (non-blocking background music)
   if (shouldPlayMusic) {
     generateMusicForSession(session as any, process.env.ELEVENLABS_API_KEY)
       .then((result) => {
@@ -610,8 +610,14 @@ async function handleFinalTranscript(
             type: "MUSIC_INTRO", 
             text: getMusicIntro(session as any) 
           });
-          // Stream music audio
-          safeSendBinary(ws, result.audioData);
+          // Send music as base64 JSON (separate channel from TTS)
+          // Convert to base64 for JSON transport
+          const base64Audio = Buffer.from(result.audioData).toString('base64');
+          safeSendJson(ws, { 
+            type: "MUSIC_AUDIO", 
+            audio: base64Audio,
+            format: "audio/mpeg"
+          });
           safeSendJson(ws, { type: "MUSIC_END" });
         }
       })
