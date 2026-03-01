@@ -84,7 +84,7 @@ Fill in:
 
 2. **Install dependencies**
 
-```
+```bash
 cd server
 npm install
 
@@ -92,33 +92,45 @@ cd ../web
 npm install
 ```
 
-## Run Locally
+3. **Configure API keys** (in `server/.env`):
 
-In two terminals:
-
+Required keys:
 ```
+DEEPGRAM_API_KEY=your_key      # Speech-to-Text
+MISTRAL_API_KEY=your_key       # LLM reasoning
+ELEVENLABS_API_KEY=your_key    # Text-to-Speech + Music
+VOICE_ID=your_voice_id         # ElevenLabs voice ID
+```
+
+## Run the Full App
+
+You need **3 terminals** (or 2 if not using local classification):
+
+### Terminal 1: Backend Server (required)
+```bash
 cd server
 npm run dev
 ```
+Server runs on `http://localhost:3001`
 
-```
+### Terminal 2: Web UI (required)
+```bash
 cd web
 npm run dev
 ```
+Web runs on `http://localhost:3000`
 
-Then open `http://localhost:3000`.
-
-### Run Classification Server (Optional)
-
-For local mental health classification using `dsuram/mistral-mental-health-lora`:
-
+### Terminal 3: Classification Server (optional)
 ```bash
 cd server/local_llm
 pip install torch transformers peft fastapi uvicorn numpy
 python classification_server.py
 ```
+Classification runs on `http://localhost:8082`
 
-The classification server runs on port 8082 by default. Set `CLASS_PORT` env var to change.
+Then open **http://localhost:3000** in Chrome and allow microphone access.
+
+### Classification Server Environment Variables
 
 Environment variables for classification server:
 - `CLASS_BASE_MODEL`: Base model (default: `mistralai/Mistral-7B-Instruct-v0.2`)
