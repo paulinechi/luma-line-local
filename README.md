@@ -49,6 +49,13 @@ Fill in:
 - `TWILIO_STREAM_URL` (optional, overrides auto-derived stream URL)
 - `TWILIO_RELAY_URL` (optional, overrides auto-derived relay URL)
 - `TWILIO_GREETING` (optional custom greeting)
+- `TWILIO_SPEECH_THRESHOLD` (VAD speech threshold for Twilio stream, default 600)
+- `TWILIO_SILENCE_THRESHOLD` (VAD silence threshold for Twilio stream, default 300)
+- `TWILIO_MAX_UTTERANCE_MS` (force-finalize if caller keeps speaking, default 3500ms)
+- `TWILIO_NO_MEDIA_FINALIZE_MS` (finalize if media stops, default 1200ms)
+- `TWILIO_FORCE_FINALIZE_SPEECH_GAP_MS` (only force-finalize if speech is still recent, default 1500ms)
+- `TWILIO_ELEVENLABS_VOICE` (optional, ConversationRelay voice string for ElevenLabs)
+- `TWILIO_ELEVENLABS_TEXT_NORMALIZATION` (optional, ConversationRelay text normalization)
 
 2. **Install dependencies**
 
@@ -247,6 +254,8 @@ The server responds with:
       welcomeGreeting="Hi, I'm Maya ... take your time. What's going on for you right now?"
       welcomeGreetingInterruptible="none"
       ttsProvider="ElevenLabs"
+      voice="elevenlabs:voice_id:YOUR_VOICE_ID;model_id:eleven_turbo_v2_5;stability:0.4;similarity_boost:0.75"
+      elevenlabsTextNormalization="auto"
     />
   </Connect>
 </Response>

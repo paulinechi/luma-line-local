@@ -23,6 +23,24 @@ const TWILIO_GREETING =
 const TWILIO_STREAM_URL = process.env.TWILIO_STREAM_URL;
 const TWILIO_RELAY_URL = process.env.TWILIO_RELAY_URL;
 const TWILIO_MODE = (process.env.TWILIO_MODE ?? "relay").toLowerCase();
+const TWILIO_ELEVENLABS_VOICE = process.env.TWILIO_ELEVENLABS_VOICE;
+const TWILIO_ELEVENLABS_TEXT_NORMALIZATION =
+  process.env.TWILIO_ELEVENLABS_TEXT_NORMALIZATION;
+const TWILIO_SPEECH_THRESHOLD = Number(
+  process.env.TWILIO_SPEECH_THRESHOLD ?? 600
+);
+const TWILIO_SILENCE_THRESHOLD = Number(
+  process.env.TWILIO_SILENCE_THRESHOLD ?? 300
+);
+const TWILIO_MAX_UTTERANCE_MS = Number(
+  process.env.TWILIO_MAX_UTTERANCE_MS ?? 3500
+);
+const TWILIO_NO_MEDIA_FINALIZE_MS = Number(
+  process.env.TWILIO_NO_MEDIA_FINALIZE_MS ?? 1200
+);
+const TWILIO_FORCE_FINALIZE_SPEECH_GAP_MS = Number(
+  process.env.TWILIO_FORCE_FINALIZE_SPEECH_GAP_MS ?? 1500
+);
 
 const server = http.createServer((req, res) => {
   if (req.url === "/health") {
@@ -42,7 +60,13 @@ const server = http.createServer((req, res) => {
       return;
     }
     const relayUrl = TWILIO_RELAY_URL ?? `${baseUrl}/twilio/relay`;
-    const twiml = `<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Response>\n  <Connect>\n    <ConversationRelay url=\"${relayUrl}\" welcomeGreeting=\"${TWILIO_GREETING}\" welcomeGreetingInterruptible=\"none\" ttsProvider=\"ElevenLabs\" />\n  </Connect>\n</Response>`;
+    const voiceAttr = TWILIO_ELEVENLABS_VOICE
+      ? ` voice=\"${TWILIO_ELEVENLABS_VOICE}\"`
+      : "";
+    const normAttr = TWILIO_ELEVENLABS_TEXT_NORMALIZATION
+      ? ` elevenlabsTextNormalization=\"${TWILIO_ELEVENLABS_TEXT_NORMALIZATION}\"`
+      : "";
+    const twiml = `<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Response>\n  <Connect>\n    <ConversationRelay url=\"${relayUrl}\" welcomeGreeting=\"${TWILIO_GREETING}\" welcomeGreetingInterruptible=\"none\" ttsProvider=\"ElevenLabs\"${voiceAttr}${normAttr} />\n  </Connect>\n</Response>`;
     res.writeHead(200, { "content-type": "text/xml" });
     res.end(twiml);
     return;
@@ -190,12 +214,41 @@ function muLawDecodeSample(mu: number) {
   return sample;
 }
 
+function muLawEncodeSample(sample: number) {
+  const BIAS = 0x84;
+  const CLIP = 32635;
+  let sign = (sample >> 8) & 0x80;
+  if (sign !== 0) {
+    sample = -sample;
+  }
+  if (sample > CLIP) {
+    sample = CLIP;
+  }
+  sample = sample + BIAS;
+  let exponent = 7;
+  for (let expMask = 0x4000; (sample & expMask) === 0 && exponent > 0; ) {
+    expMask >>= 1;
+    exponent -= 1;
+  }
+  const mantissa = (sample >> (exponent + 3)) & 0x0f;
+  const mu = ~(sign | (exponent << 4) | mantissa);
+  return mu & 0xff;
+}
+
 function muLawToPcm(muLaw: Uint8Array) {
   const pcm = new Int16Array(muLaw.length);
   for (let i = 0; i < muLaw.length; i += 1) {
     pcm[i] = muLawDecodeSample(muLaw[i]);
   }
   return pcm;
+}
+
+function pcm16ToMuLaw(pcm: Int16Array) {
+  const out = new Uint8Array(pcm.length);
+  for (let i = 0; i < pcm.length; i += 1) {
+    out[i] = muLawEncodeSample(pcm[i]);
+  }
+  return out;
 }
 
 function upsampleTo16k(pcm8k: Int16Array) {
@@ -208,6 +261,19 @@ function upsampleTo16k(pcm8k: Int16Array) {
     const next = i < pcm8k.length - 1 ? pcm8k[i + 1] : curr;
     out[i * 2] = curr;
     out[i * 2 + 1] = Math.round((curr + next) / 2);
+  }
+  return out;
+}
+
+function downsampleTo8k(pcm16k: Int16Array) {
+  if (pcm16k.length === 0) {
+    return pcm16k;
+  }
+  const out = new Int16Array(Math.floor(pcm16k.length / 2));
+  for (let i = 0; i < out.length; i += 1) {
+    const a = pcm16k[i * 2];
+    const b = pcm16k[i * 2 + 1] ?? a;
+    out[i] = Math.round((a + b) / 2);
   }
   return out;
 }
@@ -312,6 +378,10 @@ type TwilioSession = Session & {
   streamSid?: string;
   allowBargeIn: boolean;
   greetingDone: boolean;
+  pcmRemainder?: Buffer;
+  lastSpeechAt?: number;
+  lastMediaAt?: number;
+  speechStartAt?: number;
 };
 
 function sendTwilioEvent(ws: WebSocket, payload: unknown) {
@@ -339,7 +409,7 @@ async function speakResponseTwilio(
       apiKey: process.env.ELEVENLABS_API_KEY,
       voiceId: process.env.VOICE_ID,
       text: response.response_text,
-      outputFormat: "ulaw_8000",
+      outputFormat: "pcm_16000",
       signal: controller.signal,
       onChunk: (chunk) => {
         if (!session.ttsHasAudio) {
@@ -349,10 +419,26 @@ async function speakResponseTwilio(
         if (!session.streamSid) {
           return;
         }
+        const buffer = Buffer.from(chunk);
+        const combined = session.pcmRemainder
+          ? Buffer.concat([session.pcmRemainder, buffer])
+          : buffer;
+        const evenLength = combined.length - (combined.length % 2);
+        const pcm16 = new Int16Array(
+          combined.buffer,
+          combined.byteOffset,
+          evenLength / 2
+        );
+        session.pcmRemainder = combined.slice(evenLength);
+        const pcm8 = downsampleTo8k(pcm16);
+        const ulaw = pcm16ToMuLaw(pcm8);
         sendTwilioEvent(ws, {
           event: "media",
           streamSid: session.streamSid,
-          media: { payload: Buffer.from(chunk).toString("base64") }
+          media: {
+            payload: Buffer.from(ulaw).toString("base64"),
+            track: "outbound"
+          }
         });
       }
     });
@@ -366,13 +452,22 @@ async function speakResponseTwilio(
         "status" in result && result.status
           ? ` status=${result.status}`
           : "";
+      const details =
+        "details" in result && result.details
+          ? ` details=${result.details}`
+          : "";
       console.log(
-        `[${session.id}] TTS unavailable (${result.reason}).${extra} Returning text only.`
+        `[${session.id}] TTS unavailable (${result.reason}).${extra}${details} Returning text only.`
       );
     } else {
       const latency = Date.now() - (session.ttsStartedAt ?? Date.now());
       console.log(`[${session.id}] TTS latency ${latency}ms (twilio)`);
     }
+  } catch (error: any) {
+    if (error?.name === "AbortError") {
+      return;
+    }
+    console.error(`[${session.id}] TTS error (twilio)`, error);
   } finally {
     session.isSpeaking = false;
     session.ttsAbort = undefined;
@@ -614,6 +709,25 @@ wssTwilio.on("connection", (ws) => {
         });
         session.allowBargeIn = true;
       }
+      // Kick off a watchdog to finalize if media stops arriving.
+      const watchdog = setInterval(async () => {
+        if (!session.speechActive) {
+          return;
+        }
+        const now = Date.now();
+        if (
+          session.lastMediaAt &&
+          now - session.lastMediaAt > TWILIO_NO_MEDIA_FINALIZE_MS
+        ) {
+          session.speechActive = false;
+          session.silenceMs = 0;
+          const finalText = await session.stt.finalize();
+          if (!shouldIgnoreTranscript(finalText)) {
+            await handleFinalTranscriptTwilio(ws, session, finalText);
+          }
+        }
+      }, 300);
+      ws.on("close", () => clearInterval(watchdog));
       return;
     }
 
@@ -622,21 +736,26 @@ wssTwilio.on("connection", (ws) => {
       if (!payload) {
         return;
       }
+      const now = Date.now();
+      session.lastMediaAt = now;
       const muLaw = Buffer.from(payload, "base64");
       const pcm8k = muLawToPcm(muLaw);
       const pcm = upsampleTo16k(pcm8k);
       const frameMs = (pcm.length / SAMPLE_RATE) * 1000;
       const energy = rms(pcm);
 
-      if (energy > VAD_THRESHOLD) {
+      if (energy > TWILIO_SPEECH_THRESHOLD) {
         if (session.isSpeaking && session.allowBargeIn) {
           interruptTtsTwilio(ws, session, "twilio_vad");
         }
         session.speechActive = true;
         session.silenceMs = 0;
+        session.lastSpeechAt = now;
+        if (!session.speechStartAt) {
+          session.speechStartAt = now;
+        }
         session.stt.acceptAudio(pcm, SAMPLE_RATE);
 
-        const now = Date.now();
         if (now - session.lastPartialAt > PARTIAL_DEBOUNCE_MS) {
           const partial = session.stt.getPartial();
           if (partial) {
@@ -646,24 +765,66 @@ wssTwilio.on("connection", (ws) => {
             session.lastPartialAt = now;
           }
         }
-      } else if (session.speechActive) {
+      } else if (session.speechActive && energy < TWILIO_SILENCE_THRESHOLD) {
         session.silenceMs += frameMs;
         if (session.silenceMs >= SILENCE_FINAL_MS) {
           session.speechActive = false;
           session.silenceMs = 0;
+          session.speechStartAt = undefined;
           const finalText = await session.stt.finalize();
           if (shouldIgnoreTranscript(finalText)) {
             session.interrupted = false;
+            session.stt.reset();
             return;
           }
+          console.log(
+            `[${session.id}] Final transcript (twilio): "${finalText}"`
+          );
           await handleFinalTranscriptTwilio(ws, session, finalText);
         }
+      }
+
+      if (
+        session.speechActive &&
+        session.speechStartAt &&
+        now - session.speechStartAt > TWILIO_MAX_UTTERANCE_MS &&
+        session.lastSpeechAt &&
+        now - session.lastSpeechAt < TWILIO_FORCE_FINALIZE_SPEECH_GAP_MS
+      ) {
+        session.speechActive = false;
+        session.silenceMs = 0;
+        session.speechStartAt = undefined;
+        const finalText = await session.stt.finalize();
+        console.log(
+          `[${session.id}] Forced finalize (twilio) after max utterance: "${finalText}"`
+        );
+        if (shouldIgnoreTranscript(finalText)) {
+          session.interrupted = false;
+          session.stt.reset();
+          return;
+        }
+        await handleFinalTranscriptTwilio(ws, session, finalText);
       }
       return;
     }
 
     if (message.event === "stop") {
       console.log(`[${session.id}] Twilio stream stopped`);
+      if (session.speechActive) {
+        session.speechActive = false;
+        session.silenceMs = 0;
+        session.speechStartAt = undefined;
+        const finalText = await session.stt.finalize();
+        console.log(
+          `[${session.id}] Finalize on stop (twilio): "${finalText}"`
+        );
+        if (shouldIgnoreTranscript(finalText)) {
+          session.interrupted = false;
+          session.stt.reset();
+          return;
+        }
+        await handleFinalTranscriptTwilio(ws, session, finalText);
+      }
       ws.close();
       return;
     }
