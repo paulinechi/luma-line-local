@@ -9,6 +9,25 @@ import { detectTriage, highTriageResponse, type TriageLevel } from "./triage.js"
 import { callLlm, type LlmResponse } from "./llm/mistral.js";
 import { streamElevenLabs } from "./tts/elevenlabs.js";
 
+// New imports for mental health features
+import {
+  processTurn,
+  generateMusicForSession,
+  getMusicIntro,
+  cleanupSession
+} from "./orchestration/conversation-orchestrator.js";
+import {
+  createEnhancedSessionDefaults,
+  extractLocation,
+  GEOGRAPHY_QUERY,
+  type EnhancedSession,
+  type ClassificationEntry,
+  type ConversationFlow
+} from "./session/types.js";
+import { registerUserLocation } from "./crisis/emergency-contact.js";
+import { streamSoothingMusic } from "./tts/music-generation.js";
+import type { MentalHealthCategory } from "./classification/classifier.js";
+
 dotenv.config();
 
 const PORT = Number(process.env.PORT ?? 3001);
@@ -119,6 +138,17 @@ type Session = {
   ttsHasAudio: boolean;
   interrupted: boolean;
   ttsInterruptedSent: boolean;
+  // Enhanced session properties for mental health features
+  turnCount: number;
+  geographyAsked: boolean;
+  userLocation?: string;
+  classificationHistory: ClassificationEntry[];
+  lastClassification?: MentalHealthCategory;
+  consecutiveSuicidalCount: number;
+  emergencyContactNotified: boolean;
+  musicGenerated: boolean;
+  musicGenerating: boolean;
+  currentFlow: ConversationFlow;
 };
 
 function createSession(): Session {
@@ -133,7 +163,9 @@ function createSession(): Session {
     isSpeaking: false,
     ttsHasAudio: false,
     interrupted: false,
-    ttsInterruptedSent: false
+    ttsInterruptedSent: false,
+    // Enhanced session defaults
+    ...createEnhancedSessionDefaults()
   };
 }
 
@@ -500,6 +532,16 @@ type RelaySession = {
   allowBargeIn: boolean;
   interrupted: boolean;
   sessionId?: string;
+  // Enhanced session properties
+  turnCount: number;
+  geographyAsked: boolean;
+  userLocation?: string;
+  classificationHistory: ClassificationEntry[];
+  lastClassification?: MentalHealthCategory;
+  consecutiveSuicidalCount: number;
+  emergencyContactNotified: boolean;
+  musicGenerated: boolean;
+  currentFlow: ConversationFlow;
 };
 
 function sendRelayText(
@@ -527,7 +569,54 @@ async function handleFinalTranscript(
   transcript: string
 ) {
   console.log(`[${session.id}] Final transcript: ${transcript}`);
+
+  // Handle geography query response
+  if (session.geographyAsked && session.currentFlow === "geography_query" && !session.userLocation) {
+    const location = extractLocation(transcript);
+    if (location) {
+      session.userLocation = location;
+      registerUserLocation(session.id, location);
+      console.log(`[${session.id}] User location: ${location}`);
+    }
+    session.currentFlow = "normal_conversation";
+    // Continue to normal greeting after location
+    const greetingResponse: LlmResponse = {
+      response_text: location 
+        ? `Thank you. I'm here with you in ${location}. What's going on for you right now?`
+        : "Thank you. What's going on for you right now?",
+      action: "ASK",
+      triage_level: "LOW"
+    };
+    session.history.push({ role: "user", content: transcript });
+    await speakResponse(ws, session, greetingResponse);
+    return;
+  }
+
   session.history.push({ role: "user", content: transcript });
+
+  // Process turn with orchestrator (classification, etc.)
+  const { classification, promptAugmentation, shouldPlayMusic } = await processTurn(
+    session as any, // Cast to EnhancedSession
+    transcript
+  );
+
+  // Generate music in parallel if it's turn 3
+  if (shouldPlayMusic) {
+    generateMusicForSession(session as any, process.env.ELEVENLABS_API_KEY)
+      .then((result) => {
+        if (result?.ok && result.audioData) {
+          // Send music introduction
+          safeSendJson(ws, { 
+            type: "MUSIC_INTRO", 
+            text: getMusicIntro(session as any) 
+          });
+          // Stream music audio
+          safeSendBinary(ws, result.audioData);
+          safeSendJson(ws, { type: "MUSIC_END" });
+        }
+      })
+      .catch((err) => console.error(`[${session.id}] Music generation error:`, err));
+  }
 
   const triage: TriageLevel = detectTriage(transcript);
   let response: LlmResponse;
@@ -536,16 +625,35 @@ async function handleFinalTranscript(
     response = highTriageResponse();
   } else {
     const start = Date.now();
+    
+    // Build messages with prompt augmentation for therapeutic context
+    const augmentedHistory = promptAugmentation 
+      ? [
+          { role: "system" as const, content: promptAugmentation },
+          ...session.history
+        ]
+      : session.history;
+
     response = await callLlm({
       apiKey: process.env.MISTRAL_API_KEY,
       model: process.env.MISTRAL_MODEL ?? "mistral-small-latest",
-      messages: session.history,
+      messages: augmentedHistory,
       interruptionNote: session.interrupted
         ? "User added new information mid-response. Acknowledge briefly and continue."
         : undefined
     });
     const latency = Date.now() - start;
     console.log(`[${session.id}] Mistral latency ${latency}ms`);
+  }
+
+  // Log classification result if available
+  if (classification) {
+    console.log(`[${session.id}] Classification: ${classification.category} (${classification.confidence.toFixed(2)})`);
+    safeSendJson(ws, {
+      type: "CLASSIFICATION",
+      category: classification.category,
+      confidence: classification.confidence
+    });
   }
 
   session.interrupted = false;
@@ -558,7 +666,41 @@ async function handleFinalTranscriptTwilio(
   transcript: string
 ) {
   console.log(`[${session.id}] Final transcript (twilio): ${transcript}`);
+
+  // Handle geography query response
+  if (session.geographyAsked && session.currentFlow === "geography_query" && !session.userLocation) {
+    const location = extractLocation(transcript);
+    if (location) {
+      session.userLocation = location;
+      registerUserLocation(session.id, location);
+      console.log(`[${session.id}] User location: ${location}`);
+    }
+    session.currentFlow = "normal_conversation";
+    const greetingResponse: LlmResponse = {
+      response_text: location 
+        ? `Thank you. I'm here with you in ${location}. What's going on for you right now?`
+        : "Thank you. What's going on for you right now?",
+      action: "ASK",
+      triage_level: "LOW"
+    };
+    session.history.push({ role: "user", content: transcript });
+    await speakResponseTwilio(ws, session, greetingResponse);
+    return;
+  }
+
   session.history.push({ role: "user", content: transcript });
+
+  // Process turn with orchestrator
+  const { classification, promptAugmentation, shouldPlayMusic } = await processTurn(
+    session as any,
+    transcript
+  );
+
+  // Generate music in parallel if turn 3
+  if (shouldPlayMusic) {
+    generateMusicForSession(session as any, process.env.ELEVENLABS_API_KEY)
+      .catch((err) => console.error(`[${session.id}] Music generation error:`, err));
+  }
 
   const triage: TriageLevel = detectTriage(transcript);
   let response: LlmResponse;
@@ -567,16 +709,28 @@ async function handleFinalTranscriptTwilio(
     response = highTriageResponse();
   } else {
     const start = Date.now();
+    
+    const augmentedHistory = promptAugmentation 
+      ? [
+          { role: "system" as const, content: promptAugmentation },
+          ...session.history
+        ]
+      : session.history;
+
     response = await callLlm({
       apiKey: process.env.MISTRAL_API_KEY,
       model: process.env.MISTRAL_MODEL ?? "mistral-small-latest",
-      messages: session.history,
+      messages: augmentedHistory,
       interruptionNote: session.interrupted
         ? "User added new information mid-response. Acknowledge briefly and continue."
         : undefined
     });
     const latency = Date.now() - start;
     console.log(`[${session.id}] Mistral latency ${latency}ms`);
+  }
+
+  if (classification) {
+    console.log(`[${session.id}] Classification: ${classification.category} (${classification.confidence.toFixed(2)})`);
   }
 
   session.interrupted = false;
@@ -610,8 +764,29 @@ wssBrowser.on("connection", (ws) => {
         session.silenceMs = 0;
         session.lastPartialAt = 0;
         session.interrupted = false;
+        // Reset enhanced session properties
+        session.turnCount = 0;
+        session.geographyAsked = false;
+        session.userLocation = undefined;
+        session.classificationHistory = [];
+        session.lastClassification = undefined;
+        session.consecutiveSuicidalCount = 0;
+        session.emergencyContactNotified = false;
+        session.musicGenerated = false;
+        session.musicGenerating = false;
+        session.currentFlow = "geography_query";
+        
         console.log(`[${session.id}] Session started`);
         safeSendJson(ws, { type: "STATUS", status: "listening" });
+        
+        // Send geography query as first message
+        session.geographyAsked = true;
+        const geographyResponse: LlmResponse = {
+          response_text: GEOGRAPHY_QUERY,
+          action: "ASK",
+          triage_level: "LOW"
+        };
+        await speakResponse(ws, session, geographyResponse);
         return;
       }
 
@@ -677,6 +852,8 @@ wssBrowser.on("connection", (ws) => {
   ws.on("close", () => {
     console.log(`[${session.id}] Session closed`);
     session.stt.close?.();
+    // Cleanup enhanced session resources
+    cleanupSession(session as any);
   });
 });
 
@@ -699,12 +876,18 @@ wssTwilio.on("connection", (ws) => {
     if (message.event === "start") {
       session.streamSid = message?.start?.streamSid;
       session.started = true;
+      // Reset enhanced session properties
+      session.currentFlow = "geography_query";
+      session.geographyAsked = false;
+      
       console.log(`[${session.id}] Twilio stream started`);
       if (!session.greetingDone) {
         session.greetingDone = true;
+        session.geographyAsked = true;
+        // Start with geography query instead of standard greeting
         await speakResponseTwilio(ws, session, {
-          response_text: TWILIO_GREETING,
-          action: "SPEAK",
+          response_text: "Hi, I'm Maya. " + GEOGRAPHY_QUERY,
+          action: "ASK",
           triage_level: "LOW"
         });
         session.allowBargeIn = true;
@@ -841,7 +1024,17 @@ wssRelay.on("connection", (ws) => {
     id: randomUUID(),
     history: [],
     allowBargeIn: false,
-    interrupted: false
+    interrupted: false,
+    // Enhanced session defaults
+    turnCount: 0,
+    geographyAsked: false,
+    userLocation: undefined,
+    classificationHistory: [],
+    lastClassification: undefined,
+    consecutiveSuicidalCount: 0,
+    emergencyContactNotified: false,
+    musicGenerated: false,
+    currentFlow: "geography_query"
   };
   console.log(`[${session.id}] Twilio relay connected`);
 
@@ -858,6 +1051,12 @@ wssRelay.on("connection", (ws) => {
       console.log(`[${session.id}] Twilio relay setup`);
       // Greeting is handled by TwiML welcomeGreeting; enable barge-in afterwards.
       session.allowBargeIn = true;
+      
+      // Send geography query after setup
+      if (!session.geographyAsked) {
+        session.geographyAsked = true;
+        sendRelayText(ws, GEOGRAPHY_QUERY, { interruptible: true, preemptible: true });
+      }
       return;
     }
 
@@ -874,7 +1073,32 @@ wssRelay.on("connection", (ws) => {
       }
 
       console.log(`[${session.id}] Relay prompt: ${text}`);
+
+      // Handle geography query response
+      if (session.currentFlow === "geography_query" && !session.userLocation) {
+        const location = extractLocation(text);
+        if (location) {
+          session.userLocation = location;
+          registerUserLocation(session.id, location);
+          console.log(`[${session.id}] User location: ${location}`);
+        }
+        session.currentFlow = "normal_conversation";
+        const greeting = location 
+          ? `Thank you. I'm here with you in ${location}. What's going on for you right now?`
+          : "Thank you. What's going on for you right now?";
+        session.history.push({ role: "user", content: text });
+        session.history.push({ role: "assistant", content: greeting });
+        sendRelayText(ws, greeting, { interruptible: true, preemptible: true });
+        return;
+      }
+
       session.history.push({ role: "user", content: text });
+
+      // Process turn with orchestrator
+      const { classification, promptAugmentation, shouldPlayMusic } = await processTurn(
+        session as any,
+        text
+      );
 
       const triage: TriageLevel = detectTriage(text);
       let response: LlmResponse;
@@ -883,16 +1107,28 @@ wssRelay.on("connection", (ws) => {
         response = highTriageResponse();
       } else {
         const start = Date.now();
+        
+        const augmentedHistory = promptAugmentation 
+          ? [
+              { role: "system" as const, content: promptAugmentation },
+              ...session.history
+            ]
+          : session.history;
+
         response = await callLlm({
           apiKey: process.env.MISTRAL_API_KEY,
           model: process.env.MISTRAL_MODEL ?? "mistral-small-latest",
-          messages: session.history,
+          messages: augmentedHistory,
           interruptionNote: session.interrupted
             ? "User added new information mid-response. Acknowledge briefly and continue."
             : undefined
         });
         const latency = Date.now() - start;
         console.log(`[${session.id}] Mistral latency ${latency}ms`);
+      }
+
+      if (classification) {
+        console.log(`[${session.id}] Classification: ${classification.category} (${classification.confidence.toFixed(2)})`);
       }
 
       session.interrupted = false;

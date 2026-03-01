@@ -11,16 +11,40 @@ A minimal, production-lean voice demo for **pre-crisis support + fast routing**.
 - Barge-in supported (client VAD + server VAD)
 - Fast routing hook when `HANDOFF` is triggered
 
+### Enhanced Mental Health Features
+
+- **Mental Health Classification**: Uses `dsuram/mistral-mental-health-lora` LoRA model to classify user state (Anxiety, Bipolar, Depression, Normal, Personality disorder, Stress, Suicidal)
+- **Classification Timing**: Runs on turn 1, then every 3 turns (4, 7, 10, etc.)
+- **Suicidal Intent Handling**:
+  - Automatically starts hotline queue for human support (runs in parallel with AI conversation)
+  - If 3 consecutive suicidal classifications, triggers emergency contact notification
+  - Emergency contacts fetched from Singpass/government systems (placeholder implementation)
+- **Therapeutic Exercises**: For Anxiety/Depression/Stress, provides evidence-based grounding exercises
+- **RAG Resources**: For Bipolar/Personality disorders, provides local mental health resources
+- **Geography Query**: Asks user location at start for localized resources
+- **Music Generation**: After 3 turns, generates soothing music via ElevenLabs Music API
+
 ## Requirements
 
 - Node.js 18+ (for native `fetch`)
 - Chrome (for Web Audio + MediaSource)
+- Python 3.10+ (for local classification model, optional)
 
 ## Project Structure
 
 ```
 /web     Next.js 14 App Router UI
 /server  Node.js + ws backend
+  /src
+    /classification  Mental health classification client
+    /crisis          Hotline queue & emergency contacts
+    /therapy         Exercises & RAG resources
+    /orchestration   Conversation flow coordinator
+    /session         Enhanced session types
+    /tts             ElevenLabs TTS & music generation
+  /local_llm
+    mental_health_server.py      Response generation model
+    classification_server.py     Classification model server
 ```
 
 ## Setup
@@ -44,7 +68,8 @@ Fill in:
 - `OPENAI_COMPAT_BASE_URL` (if using an OpenAI-compatible local server)
 - `OPENAI_COMPAT_MODEL` (model name, e.g. LoRA adapter name for vLLM)
 - `OPENAI_COMPAT_API_KEY` (if your server expects auth)
-- `ELEVENLABS_API_KEY`
+- `CLASSIFICATION_URL` (classification server URL, default: `http://127.0.0.1:8082/classify`)
+- `ELEVENLABS_API_KEY` (for TTS and music generation)
 - `VOICE_ID`
 - `TWILIO_STREAM_URL` (optional, overrides auto-derived stream URL)
 - `TWILIO_RELAY_URL` (optional, overrides auto-derived relay URL)
@@ -82,6 +107,24 @@ npm run dev
 ```
 
 Then open `http://localhost:3000`.
+
+### Run Classification Server (Optional)
+
+For local mental health classification using `dsuram/mistral-mental-health-lora`:
+
+```bash
+cd server/local_llm
+pip install torch transformers peft fastapi uvicorn numpy
+python classification_server.py
+```
+
+The classification server runs on port 8082 by default. Set `CLASS_PORT` env var to change.
+
+Environment variables for classification server:
+- `CLASS_BASE_MODEL`: Base model (default: `mistralai/Mistral-7B-Instruct-v0.2`)
+- `CLASS_ADAPTER`: LoRA adapter (default: `dsuram/mistral-mental-health-lora`)
+- `CLASS_PORT`: Server port (default: `8082`)
+- `CLASS_USE_4BIT`: Enable 4-bit quantization on CUDA (default: `false`)
 
 ### WebSocket URL
 
