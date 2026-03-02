@@ -4,11 +4,13 @@ A minimal, production-lean voice demo for **pre-crisis support + fast routing**.
 
 ## What This Demo Does
 
-- Single-page voice UI that feels like a phone call
-- Real-time mic capture → WebSocket → server
-- Server performs: STT (stub) → triage → Mistral reasoning → ElevenLabs TTS
-- Audio streams back to the browser
-- Barge-in supported (client VAD + server VAD)
+- Supports **two entry channels**:
+  - Browser voice UI (single-page web app)
+  - Real phone calls via Twilio (`/twilio/voice` → relay/stream WebSocket)
+- Real-time audio capture/streaming over WebSocket to the Node server
+- Server pipeline: STT (Deepgram or stub) → triage → Mistral reasoning → ElevenLabs TTS
+- Audio streams back to the active channel (browser playback or Twilio call audio)
+- Barge-in supported (browser VAD + Twilio interrupt/media handling)
 - Fast routing hook when `HANDOFF` is triggered
 
 ### Enhanced Mental Health Features
